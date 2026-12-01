@@ -18,6 +18,10 @@ _protocol_error() {
     return 1
 }
 
+protocol_xhttp_options() {
+    printf '%s' "$1" | "${XM_PYTHON:-python3}" "$_XM_PROTOCOL_OUTBOUND" xhttp-options
+}
+
 protocol_validate_node() {
     [[ $# == 1 || $# == 2 ]] || { _protocol_error '需要节点 JSON [strict|maintenance]'; return 1; }
     printf '%s' "$1" | _protocol_validate_json "${2:-strict}" node
@@ -56,6 +60,26 @@ def openssl(args,data=None):
     r=subprocess.run(["openssl"]+args,input=data,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
     need(r.returncode==0,"密钥或证书校验失败")
     return r.stdout
+def validate_tls(n,sni):
+    cert=n.get("tls_cert"); key=n.get("tls_key")
+    need(isinstance(cert,str) and 1<=len(cert.encode())<=262144 and isinstance(key,str) and 1<=len(key.encode())<=16384,"TLS PEM 内容或大小无效")
+    need(cert.count("-----BEGIN CERTIFICATE-----")>=1 and cert.count("-----BEGIN CERTIFICATE-----")==cert.count("-----END CERTIFICATE-----"),"证书 PEM 格式无效")
+    need(bool(re.fullmatch(r"-----BEGIN (?:RSA |EC )?PRIVATE KEY-----\s+[A-Za-z0-9+/=\r\n]+-----END (?:RSA |EC )?PRIVATE KEY-----\s*",key)),"只支持未加密 PEM 私钥")
+    certbytes=cert.encode(); keybytes=key.encode()
+    if sys.argv[1]=="strict":
+        openssl(["x509","-noout","-checkend","0"],certbytes)
+        start=openssl(["x509","-noout","-startdate"],certbytes).decode().strip().split("=",1)[1]
+        need(datetime.datetime.strptime(start,"%b %d %H:%M:%S %Y %Z").replace(tzinfo=datetime.timezone.utc)<=datetime.datetime.now(datetime.timezone.utc),"证书尚未生效")
+    san=openssl(["x509","-noout","-ext","subjectAltName"],certbytes)
+    need(b"DNS:" in san or b"IP Address:" in san,"证书必须包含 SAN")
+    try: ipaddress.ip_address(sni); flag="-checkip"
+    except ValueError: flag="-checkhost"
+    need(b"does match certificate" in openssl(["x509","-noout",flag,sni],certbytes),"证书 SAN 与 SNI 不匹配")
+    need(openssl(["x509","-pubkey","-noout"],certbytes)==openssl(["pkey","-passin","pass:","-pubout"],keybytes),"证书与私钥不匹配")
+def paired_key(private, public):
+    der=bytes.fromhex("302e020100300506032b656e04220420")+private
+    derived=openssl(["pkey","-inform","DER","-pubout","-outform","DER"],der)[-32:]
+    need(derived==public and any(public),"公私钥不匹配")
 def validate(n):
     need(isinstance(n,dict),"节点必须是对象")
     try: outbound.validate_node(n)
@@ -67,6 +91,17 @@ def validate(n):
     extras={"vless-reality":{"uuid","private_key","public_key","short_id","sni","target"},"vless-xhttp":{"uuid","private_key","public_key","short_id","sni","target","path","mode"},"shadowsocks":{"method","password"},"vless-ws":{"uuid","sni","path","tls_cert","tls_key"},"socks5":{"username","password"},"anytls":{"sni","tls_cert","tls_key","password"},"hysteria2":{"sni","tls_cert","tls_key","password"},"tuicv5":{"sni","tls_cert","tls_key","uuid","password"}}
     need(t in extras,"未知协议")
     optional={"outbound_route"}
+    if t=="vless-xhttp":
+        optional.update(("security","xhttp_options","decryption","encryption"))
+        need(n.get("security","reality") in ("reality","tls"),"XHTTP security 须为 reality 或 tls")
+        if n.get("security")=="tls":
+            extras[t]={"uuid","sni","path","mode","tls_cert","tls_key"}
+        if "decryption" in n or "encryption" in n:
+            enc_mode, public=outbound.enc_client_key(text(n,"encryption"))
+            match=re.fullmatch(r"mlkem768x25519plus\.(native|xorpub|random)\.(0|[1-9][0-9]{0,7})s\.([A-Za-z0-9_-]{43})",text(n,"decryption"))
+            need(match and match[1]==enc_mode,"ENC decryption 格式或模式与 encryption 不符")
+            paired_key(key32(match[3]),public)
+        outbound.validate_xhttp_options(n.get("xhttp_options", {}))
     if t=="hysteria2":
         optional.add("engine")
         need(n.get("engine","sing-box") in ("xray","sing-box"),"HY2 核心字段无效")
@@ -77,15 +112,16 @@ def validate(n):
     host(text(n,"address"))
     if t in ("vless-reality","vless-xhttp"):
         u=text(n,"uuid"); need(str(uuid.UUID(u))==u.lower(),"UUID 格式无效")
-        priv=key32(text(n,"private_key")); pub=key32(text(n,"public_key"))
-        der=bytes.fromhex("302e020100300506032b656e04220420")+priv
-        derived=openssl(["pkey","-inform","DER","-pubout","-outform","DER"],der)[-32:]
-        need(derived==pub and any(pub),"REALITY 公私钥不匹配")
-        need(bool(re.fullmatch(r"(?:[0-9a-fA-F]{2}){1,8}",text(n,"short_id"))),"shortId 必须为 2..16 位偶数十六进制")
-        host(text(n,"sni")); need(":" not in n["sni"],"SNI 必须为域名或 IPv4")
-        m=re.fullmatch(r"(\[[0-9a-fA-F:]+\]|[^:]+):([0-9]{1,5})",text(n,"target"))
-        need(m is not None,"REALITY target 必须为 host:port（IPv6 用方括号）")
-        host(m.group(1).strip("[]")); need(1<=int(m.group(2))<=65535,"target 端口无效")
+        if n.get("security")=="tls":
+            sni=text(n,"sni"); host(sni); need(":" not in sni,"XHTTP TLS SNI 须为域名或 IPv4"); validate_tls(n,sni)
+        else:
+            priv=key32(text(n,"private_key")); pub=key32(text(n,"public_key"))
+            paired_key(priv,pub)
+            need(bool(re.fullmatch(r"(?:[0-9a-fA-F]{2}){1,8}",text(n,"short_id"))),"shortId 必须为 2..16 位偶数十六进制")
+            host(text(n,"sni")); need(":" not in n["sni"],"SNI 必须为域名或 IPv4")
+            m=re.fullmatch(r"(\[[0-9a-fA-F:]+\]|[^:]+):([0-9]{1,5})",text(n,"target"))
+            need(m is not None,"REALITY target 必须为 host:port（IPv6 用方括号）")
+            host(m.group(1).strip("[]")); need(1<=int(m.group(2))<=65535,"target 端口无效")
         if t=="vless-xhttp":
             path=text(n,"path",2,128)
             need(bool(re.fullmatch(r"/[A-Za-z0-9/_-]+",path)) and "//" not in path,"XHTTP path 必须以 / 开头，长度 2..128，仅含 ASCII 字母、数字、/、_、-，禁止连续斜线")
@@ -101,21 +137,7 @@ def validate(n):
             path=text(n,"path",2,128)
             need(bool(re.fullmatch(r"/[A-Za-z0-9/_-]+",path)) and "//" not in path,"WS path 格式无效")
         else: text(n,"password",16,256)
-        cert=n.get("tls_cert"); key=n.get("tls_key")
-        need(isinstance(cert,str) and 1<=len(cert.encode())<=262144 and isinstance(key,str) and 1<=len(key.encode())<=16384,"TLS PEM 内容或大小无效")
-        need(cert.count("-----BEGIN CERTIFICATE-----")>=1 and cert.count("-----BEGIN CERTIFICATE-----")==cert.count("-----END CERTIFICATE-----"),"证书 PEM 格式无效")
-        need(bool(re.fullmatch(r"-----BEGIN (?:RSA |EC )?PRIVATE KEY-----\s+[A-Za-z0-9+/=\r\n]+-----END (?:RSA |EC )?PRIVATE KEY-----\s*",key)),"只支持未加密 PEM 私钥")
-        certbytes=cert.encode(); keybytes=key.encode()
-        if sys.argv[1]=="strict":
-            openssl(["x509","-noout","-checkend","0"],certbytes)
-            start=openssl(["x509","-noout","-startdate"],certbytes).decode().strip().split("=",1)[1]
-            need(datetime.datetime.strptime(start,"%b %d %H:%M:%S %Y %Z").replace(tzinfo=datetime.timezone.utc)<=datetime.datetime.now(datetime.timezone.utc),"证书尚未生效")
-        san=openssl(["x509","-noout","-ext","subjectAltName"],certbytes)
-        need(b"DNS:" in san or b"IP Address:" in san,"证书必须包含 SAN")
-        try: ipaddress.ip_address(sni); flag="-checkip"
-        except ValueError: flag="-checkhost"
-        need(b"does match certificate" in openssl(["x509","-noout",flag,sni],certbytes),"证书 SAN 与 SNI 不匹配")
-        need(openssl(["x509","-pubkey","-noout"],certbytes)==openssl(["pkey","-passin","pass:","-pubout"],keybytes),"证书与私钥不匹配")
+        validate_tls(n,sni)
     elif t=="shadowsocks":
         method=text(n,"method")
         sizes={"2022-blake3-aes-128-gcm":16,"2022-blake3-aes-256-gcm":32}
@@ -142,15 +164,61 @@ except (ValueError,TypeError,KeyError,OSError) as e:
 ' "$mode" "$shape" "$_XM_PROTOCOL_OUTBOUND"
 }
 
+# Manual ENC values are two lines on stdin, including when the menu supplies them.
+protocol_set_enc() {
+    local node=$1 mode=$2 private public generated core
+    case $mode in
+        none) jq -c 'del(.decryption,.encryption)' <<< "$node"; return ;;
+        auto)
+            core=${XRAY_BIN:-${XM_BIN:-/opt/xray-manager/bin/xray}}
+            generated=$("$core" vlessenc) || { _protocol_error '当前核心无法生成 ENC 参数'; return 1; }
+            # Select the X25519 authentication pair by the length of its keys.
+            private=$(sed -nE 's/^"decryption": "(mlkem768x25519plus\.native\.600s\.[A-Za-z0-9_-]{43})"$/\1/p' <<< "$generated")
+            public=$(sed -nE 's/^"encryption": "(mlkem768x25519plus\.native\.0rtt\.[A-Za-z0-9_-]{43})"$/\1/p' <<< "$generated")
+            ;;
+        manual)
+            [[ ! -t 0 ]] || printf '输入服务端 decryption（隐藏）\n' >&2
+            IFS= read -rs private || return 2
+            [[ $private != :q ]] || return 2
+            [[ ! -t 0 ]] || printf '输入客户端 encryption（隐藏）\n' >&2
+            IFS= read -rs public || [[ -n $public ]] || return 2
+            [[ $public != :q ]] || return 2
+            ;;
+        *) _protocol_error 'ENC 可选 none、auto、manual'; return 1 ;;
+    esac
+    node=$(printf '%s\0' "$node" "$private" "$public" | jq -Rsc 'split("\u0000") | (.[0]|fromjson)+{decryption:.[1],encryption:.[2]}') || return 1
+    protocol_validate_node "$node" || return 1
+    printf '%s\n' "$node"
+}
+
 protocol_new() {
     [[ $# -ge 5 ]] || { _protocol_error '参数不足'; return 1; }
     local type=$1 id=$2 name=$3 port=$4 address=$5 node extra core keys private public uid short
+    local enc=none flag_index=$(($#-1))
+    if [[ $type == vless-xhttp || $type == vless-xhttp-tls ]] && [[ ${!flag_index} == --enc ]]; then
+        enc=${!#}
+        set -- "${@:1:$#-2}"
+    fi
     shift 5
     [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 )) || { _protocol_error '端口无效'; return 1; }
     case "$type" in
+        vless-xhttp-tls)
+            [[ $# == 5 || $# == 6 ]] || { _protocol_error 'XHTTP TLS 需要 SNI PATH MODE CERT KEY [参数JSON]'; return 1; }
+            local tls_options='{}' tls_data
+            if [[ $# == 6 ]]; then tls_options=$(protocol_xhttp_options "$6") || return 1; fi
+            type=vless-xhttp
+            tls_data=$(protocol_tls_read "$4" "$5" "$1") || return 1
+            uid=$("${XM_PYTHON:-python3}" -c 'import uuid; print(uuid.uuid4())') || return 1
+            extra=$(jq -c --arg uuid "$uid" --arg path "$2" --arg mode "$3" --argjson options "$tls_options" \
+                '.+{security:"tls",$uuid,$path,$mode} + (if $options=={} then {} else {xhttp_options:$options} end)' <<< "$tls_data") || return 1
+            ;;
         vless-reality|vless-xhttp)
-            local required=2
+            local required=2 options='{}'
             [[ $type != vless-xhttp ]] || required=4
+            if [[ $type == vless-xhttp ]] && (( $# == 5 || $# == 9 )); then
+                options=$(protocol_xhttp_options "${!#}") || return 1
+                set -- "${@:1:$#-1}"
+            fi
             [[ $# == "$required" || $# == $((required+4)) ]] || { _protocol_error 'VLESS 需要 SNI TARGET，XHTTP 还需 PATH MODE；可附 UUID PRIVATE PUBLIC SHORTID'; return 1; }
             if [[ $# == $((required+4)) ]]; then
                 local offset=$((required+1)); uid=${!offset}; offset=$((offset+1)); private=${!offset}; offset=$((offset+1)); public=${!offset}; offset=$((offset+1)); short=${!offset}
@@ -165,7 +233,7 @@ protocol_new() {
             fi
             extra=$(printf '%s\0' "$uid" "$private" "$public" "$short" "$1" "$2" | jq -Rs 'split("\u0000")|{uuid:.[0],private_key:.[1],public_key:.[2],short_id:.[3],sni:.[4],target:.[5]}') || return 1
             if [[ $type == vless-xhttp ]]; then
-                extra=$(printf '%s\0' "$extra" "$3" "$4" | jq -Rs 'split("\u0000")|(.[0]|fromjson)+{path:.[1],mode:.[2]}') || return 1
+                extra=$(printf '%s\0' "$extra" "$3" "$4" | jq -Rs --argjson options "$options" 'split("\u0000")|(.[0]|fromjson)+{path:.[1],mode:.[2]} + (if $options=={} then {} else {xhttp_options:$options} end)') || return 1
             fi
             ;;
         vless-ws|anytls|hysteria2|tuicv5)
@@ -212,6 +280,7 @@ protocol_new() {
         *) _protocol_error '未知协议'; return 1 ;;
     esac
     node=$(printf '%s\0' "$id" "$name" "$type" "$port" "$address" "$extra" | jq -Rsc 'split("\u0000")|{id:.[0],name:.[1],type:.[2],port:(.[3]|tonumber),address:.[4]}+(.[5]|fromjson)') || return 1
+    if [[ $enc != none ]]; then protocol_set_enc "$node" "$enc"; return; fi
     protocol_validate_node "$node" || return 1
     printf '%s\n' "$node"
 }
@@ -246,7 +315,10 @@ except OSError as e:
           (if .type=="vless-reality" then
             {protocol:"vless",settings:{clients:[{id:.uuid,flow:"xtls-rprx-vision"}],decryption:"none"},streamSettings:{network:"raw",security:"reality",realitySettings:{show:false,target:.target,xver:0,serverNames:[.sni],privateKey:.private_key,shortIds:[.short_id]}}}
           elif .type=="vless-xhttp" then
-            {protocol:"vless",settings:{clients:[{id:.uuid}],decryption:"none"},streamSettings:{network:"xhttp",security:"reality",xhttpSettings:{path:.path,mode:.mode},realitySettings:{show:false,target:.target,xver:0,serverNames:[.sni],privateKey:.private_key,shortIds:[.short_id]}}}
+            {protocol:"vless",settings:{clients:[{id:.uuid}],decryption:(.decryption // "none")},streamSettings:(
+                {network:"xhttp",xhttpSettings:({path:.path,mode:.mode}+(.xhttp_options // {}))} +
+                (if .security=="tls" then {security:"tls",tlsSettings:{alpn:["h2"],certificates:[{certificate:(.tls_cert|split("\n")),key:(.tls_key|split("\n"))}]}}
+                 else {security:"reality",realitySettings:{show:false,target:.target,xver:0,serverNames:[.sni],privateKey:.private_key,shortIds:[.short_id]}} end))}
           elif .type=="vless-ws" then
             {protocol:"vless",settings:{clients:[{id:.uuid}],decryption:"none"},streamSettings:{network:"ws",security:"tls",wsSettings:{path:.path},tlsSettings:{minVersion:"1.2",certificates:[{certificate:(.tls_cert|split("\n")),key:(.tls_key|split("\n"))}]}}}
           elif .type=="hysteria2" then
@@ -271,7 +343,12 @@ if n["type"]=="vless-reality":
     opts={"encryption":"none","flow":"xtls-rprx-vision","security":"reality","sni":n["sni"],"fp":"chrome","pbk":n["public_key"],"sid":n["short_id"],"type":"tcp"}
     uri="vless://"+q(n["uuid"])+tail+"?"+urllib.parse.urlencode(opts,quote_via=urllib.parse.quote)
 elif n["type"]=="vless-xhttp":
-    opts={"encryption":"none","security":"reality","sni":n["sni"],"fp":"chrome","pbk":n["public_key"],"sid":n["short_id"],"type":"xhttp","path":n["path"],"mode":n["mode"]}
+    opts={"encryption":n.get("encryption","none"),"security":n.get("security","reality"),"sni":n["sni"],"fp":"chrome","type":"xhttp","path":n["path"],"mode":n["mode"]}
+    if opts["security"]=="tls": opts["alpn"]="h2"
+    else: opts.update(pbk=n["public_key"],sid=n["short_id"])
+    extra=dict(n.get("xhttp_options", {}))
+    if "host" in extra: opts["host"]=extra.pop("host")
+    if extra: opts["extra"]=json.dumps(extra,separators=(",",":"))
     uri="vless://"+q(n["uuid"])+tail+"?"+urllib.parse.urlencode(opts,quote_via=urllib.parse.quote)
 elif n["type"]=="vless-ws":
     uri="vless://"+q(n["uuid"])+tail+"?"+urllib.parse.urlencode({"encryption":"none","security":"tls","sni":n["sni"],"type":"ws","path":n["path"]},quote_via=urllib.parse.quote)
@@ -320,10 +397,10 @@ try:
     values=[]
     for path,limit,secret in ((cert,262144,False),(key,16384,True)):
         if not os.path.isabs(path): raise ValueError("证书与私钥需要绝对路径")
-        fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW)
+        fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
         with os.fdopen(fd,"rb") as f:
             st=os.fstat(f.fileno())
-            if not stat.S_ISREG(st.st_mode) or st.st_size>limit or st.st_mode&0o022 or (secret and st.st_mode&0o007): raise ValueError("TLS 文件类型/体积/权限无效")
+            if not stat.S_ISREG(st.st_mode) or st.st_size>limit or st.st_mode&0o022 or (secret and st.st_mode&0o077): raise ValueError("TLS 文件类型/体积/权限无效")
             raw=f.read(limit+1)
             if len(raw)>limit: raise ValueError("TLS 文件过大")
             values.append(raw.decode("ascii"))

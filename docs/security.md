@@ -1,6 +1,6 @@
 # 安全更新与修复边界
 
-核查日期：2026-11-01。项目使用 Xray v26.10.31，历史节点的辅助核心使用 sing-box 1.14.4；管理器本身是 Bash 与 Python，不安装或运行 PHP。
+以下安全核查记录于 2026-11-01。当前默认主核心为 Xray v26.11.9，历史节点的辅助核心使用 sing-box 1.14.4；管理器本身是 Bash 与 Python，不安装或运行 PHP。
 
 ## Linux 内核与 MPTCP
 
@@ -12,7 +12,7 @@
 
 ```sh
 xy update-manager
-xy upgrade v26.10.31
+xy upgrade v26.11.9
 # 仅已有历史辅助核心时执行：
 xy upgrade-extra
 xy service restart

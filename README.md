@@ -9,7 +9,7 @@
 | 系统 | Debian 12 / 13、Alpine 3.23 / 3.24 |
 | 架构 | amd64、arm64 |
 | 服务管理 | Debian 使用 systemd；Alpine 使用 OpenRC |
-| Xray 默认版本 | v26.10.31，可指定官方版本升级 |
+| Xray 默认版本 | v26.11.9，可指定官方版本升级 |
 | 历史节点兼容 | 保留既有 sing-box 节点的管理及数据迁移 |
 
 安装和管理操作需要 root，依赖由安装器准备。首次安装没有节点，不开放代理监听；添加节点后，请按实际端口配置服务器防火墙和云安全组。
@@ -83,11 +83,13 @@ sh install.sh
 | 协议 | 核心 | 说明 |
 | --- | --- | --- |
 | VLESS REALITY Vision | Xray | 自动生成 UUID、密钥和 ShortID |
-| VLESS XHTTP + REALITY | Xray | 支持 packet-up、auto、stream-up、stream-one |
+| VLESS XHTTP + REALITY / TLS | Xray | 可选传输模式、Host、填充、请求或响应头开关与 VLESS Encryption |
 | Shadowsocks 2022 | Xray | 可选 AES-128-GCM / AES-256-GCM，TCP / UDP |
 | VLESS WebSocket + TLS | Xray | 使用已有 TLS 证书与私钥 |
 | 认证 SOCKS5 | Xray | 用户名密码认证，协议本身不加密 |
 | Hysteria2 / HY2 | Xray | QUIC / UDP，使用 TLS 证书和私钥 |
+
+添加 XHTTP 时，在添加菜单选 `[2]` 使用 REALITY，选 `[7]` 使用自己的 TLS 证书和私钥。路径、模式和传输参数均可自定义，ENC 可关闭、自动生成或手动输入配对值。修改传输参数、证书或 ENC 后，请重新分享并更新客户端配置。
 
 添加 SS2022 时可选择 `2022-blake3-aes-128-gcm` 或 `2022-blake3-aes-256-gcm`，分别自动生成 16 / 32 字节 Base64 主密钥。添加节点时可使用随机 ID、名称、端口及凭据；对外地址可自动探测或手动填写。REALITY / XHTTP 默认 SNI 为 `genshin.hoyoverse.com`，目标为该域名的 443 端口，可按服务器连通情况调整。
 
@@ -103,7 +105,7 @@ xy edit node-a port 1444
 xy --yes delete node-b
 ```
 
-HY2 新节点使用 Xray；已有安装建议先通过“版本升级”更新到 v26.10.31。更新管理脚本不会强制切换现有核心，旧 HY2 节点保持原运行方式。
+HY2 新节点使用 Xray；已有安装建议先通过“版本升级”更新到 v26.11.9。更新管理脚本不会强制切换现有核心，旧 HY2 节点保持原运行方式。
 
 完整协议参数及 TLS 要求见 [协议说明](docs/protocols.md)，全部命令可用 `xy help` 查看。日常凭据输入建议使用菜单，避免写入 Shell 历史或进程参数。
 
@@ -134,12 +136,12 @@ xy update-manager
 更新保留核心和节点；失败时恢复管理代码与受管服务定义。成功后重新运行 `xy`，加载新脚本。Xray 核心通过 `[2] 版本升级` 选择版本，或显式指定官方版本；`rollback` 切换到保存的上一版核心。
 
 ```sh
-xy upgrade v26.10.31
+xy upgrade v26.11.9
 xy service status
 xy diagnose
 ```
 
-[Xray v26.10.31](https://github.com/XTLS/Xray-core/releases/tag/v26.10.31) 是上游正式安全更新，默认关闭 MPTCP。已有服务器请执行上述核心升级命令，仅更新管理脚本不会升级核心。上游同时建议更新 Linux 内核；核心升级不能替代内核修复，不建议回退到已撤下的版本。
+[Xray v26.11.9](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9) 是本项目默认安装的正式版。已有服务器请执行上述核心升级命令，仅更新管理脚本不会升级核心。Linux 系统的安全更新请参阅下方的安全更新说明。
 
 历史节点使用的辅助核心固定为 sing-box 1.14.4。已安装旧辅助核心时，在 `[2] 版本升级` 选择 `s`，或执行：
 

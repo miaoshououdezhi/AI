@@ -33,7 +33,7 @@ xray-manager — Xray 中文交互管理
 用法：xy（或 bash xray-manager.sh） [--yes] <命令> [参数]
 无参数：打开交互菜单；help：显示本帮助。
 
-  install [v版本]                 安装，默认 v26.10.31；重复安装保留节点
+  install [v版本]                 安装，默认 v26.11.9；重复安装保留节点
   update-manager                 获取项目 main 的最新管理脚本（保留核心/节点）
   update-system                  更新当前 Debian/Alpine 软件包，需要确认或 --yes
   system-update-schedule status 查看系统包定时更新状态
@@ -45,7 +45,10 @@ xray-manager — Xray 中文交互管理
   rollback                       切换到上一版核心
   list                           列出节点（不显示秘密）
   add vless-reality ID 名称 端口 地址 SNI TARGET [UUID 私钥 公钥 ShortID]
-  add vless-xhttp ID 名称 端口 地址 SNI TARGET PATH MODE [UUID 私钥 公钥 ShortID]
+  add vless-xhttp ID 名称 端口 地址 SNI TARGET PATH MODE [UUID 私钥 公钥 ShortID] [参数JSON] [--enc none|auto|manual]
+  add vless-xhttp-tls ID 名称 端口 地址 SNI PATH MODE 证书路径 私钥路径 [参数JSON] [--enc none|auto|manual]
+  edit ID xhttp_options JSON      修改 XHTTP 传输参数，{} 恢复默认
+  edit ID enc none|auto|manual    关闭、生成或从标准输入读取 ENC 参数对
   add shadowsocks ID 名称 端口 地址 [密码 [加密算法]]
   edit ID FIELD VALUE             修改匹配协议字段；keys PRIVATE PUBLIC
   edit ID tls CERT KEY [SNI]       同时替换 TLS 证书和私钥（私密 PEM 内嵌）
@@ -318,7 +321,7 @@ xm_add() {
     [[ $type != hysteria2 ]] || xm_hy2_core_ready || return 1
     case $type in
         vless-reality) (($# == 7 || $# == 11)) || { xm_usage_error 'VLESS 需要 SNI TARGET，可选的 UUID/私钥/公钥/ShortID 须同时提供。'; return 2; } ;;
-        vless-xhttp) (($# == 9 || $# == 13)) || { xm_usage_error 'XHTTP 需要 SNI TARGET PATH MODE，可选四项密钥须同时提供。'; return 2; } ;;
+        vless-xhttp|vless-xhttp-tls) ;; # protocol_new checks XHTTP variants after parsing --enc.
         vless-ws) (($# == 9 || $# == 10)) || { xm_usage_error 'WS需要SNI PATH CERT KEY，可选UUID。'; return 2; } ;;
         socks5) (($# == 5 || $# == 7)) || { xm_usage_error 'SOCKS5可选用户名和密码须成对。'; return 2; } ;;
         hysteria2) (($# == 8 || $# == 9)) || { xm_usage_error 'TLS协议需要SNI CERT KEY，可选密码。'; return 2; } ;;
@@ -338,14 +341,25 @@ xm_node_patch() {
     type=$(jq -r .type <<< "$node") || return 1
     [[ $field != shortid ]] || field=short_id
     case "$type:$field" in
-        *:name|*:port|*:address|shadowsocks:password|vless-reality:uuid|vless-reality:sni|vless-reality:target|vless-reality:short_id|vless-reality:keys|vless-xhttp:uuid|vless-xhttp:sni|vless-xhttp:target|vless-xhttp:short_id|vless-xhttp:keys|vless-xhttp:path|vless-xhttp:mode|vless-ws:uuid|vless-ws:sni|vless-ws:path|vless-ws:tls|anytls:sni|anytls:password|anytls:tls|hysteria2:sni|hysteria2:password|hysteria2:tls|tuicv5:sni|tuicv5:uuid|tuicv5:password|tuicv5:tls|socks5:username|socks5:password) ;;
+        *:name|*:port|*:address|shadowsocks:password|vless-reality:uuid|vless-reality:sni|vless-reality:target|vless-reality:short_id|vless-reality:keys|vless-xhttp:uuid|vless-xhttp:sni|vless-xhttp:target|vless-xhttp:short_id|vless-xhttp:keys|vless-xhttp:enc|vless-xhttp:xhttp_options|vless-xhttp:tls|vless-xhttp:path|vless-xhttp:mode|vless-ws:uuid|vless-ws:sni|vless-ws:path|vless-ws:tls|anytls:sni|anytls:password|anytls:tls|hysteria2:sni|hysteria2:password|hysteria2:tls|tuicv5:sni|tuicv5:uuid|tuicv5:password|tuicv5:tls|socks5:username|socks5:password) ;;
         *) xm_error '该字段不属于当前节点协议；ID、类型和加密算法固定。'; return 2 ;;
     esac
-    if [[ $field == tls ]]; then
+    if [[ $field == enc ]]; then
+        (($# == 3)) || return 2
+        protocol_set_enc "$node" "$value"
+        return
+    elif [[ $field == xhttp_options ]]; then
+        (($# == 3)) || return 2
+        value=$(protocol_xhttp_options "$value") || return 1
+        candidate=$(jq -c --argjson options "$value" 'if $options=={} then del(.xhttp_options) else .xhttp_options=$options end' <<< "$node") || return 1
+    elif [[ $field == tls ]]; then
         (($# == 4 || $# == 5)) || { xm_error 'TLS需要证书和私钥路径，可选新SNI。'; return 2; }
         local tls sni=${5:-$(jq -r .sni <<< "$node")}
         tls=$(protocol_tls_read "$value" "$4" "$sni") || return 1
         candidate=$(printf '%s\0' "$node" "$tls" "$sni" | jq -Rsc 'split("\u0000") as $data | ($data[0]|fromjson) + ($data[1]|fromjson) | .sni=$data[2]') || return 1
+        if [[ $type == vless-xhttp ]]; then
+            candidate=$(jq -c 'del(.private_key,.public_key,.short_id,.target) | .security="tls"' <<< "$candidate") || return 1
+        fi
     elif [[ $field == keys ]]; then
         (($# == 4)) || { xm_error 'REALITY 密钥须同时提供私钥和公钥。'; return 2; }
         candidate=$(printf '%s\0' "$node" "$value" "$4" | jq -Rsc 'split("\u0000") as $data | ($data[0]|fromjson) | .private_key=$data[1] | .public_key=$data[2]') || return 1
@@ -507,15 +521,22 @@ xm_menu_route_add() {
     xm_dispatch route add "$id" "$mode" "$XM_DOMAINS" "$XM_IPS"
 }
 xm_menu_edit() {
-    local original=$1 field=${2:-} type id XM_CHOICE XM_VALUE XM_PRIVATE XM_PUBLIC XM_CERT XM_KEY XM_SNI XM_CONFIRM candidate index
+    local original=$1 field=${2:-} type id XM_ENC_MODE XM_CHOICE XM_VALUE XM_PRIVATE XM_PUBLIC XM_CERT XM_KEY XM_SNI XM_CONFIRM candidate index
     local -a fields=(port address) captions=('监听端口' '对外地址（IP/域名）')
     type=$(jq -r .type <<< "$original"); id=$(jq -r .id <<< "$original")
     if [[ -z $field ]]; then
         case $type in
             vless-reality|vless-xhttp)
-                fields+=(sni target uuid short_id keys)
-                captions+=('REALITY SNI' 'REALITY 目标（域名:端口）' 'UUID' 'ShortID（偶数位十六进制）' 'REALITY 公私钥（成对替换）')
-                [[ $type != vless-xhttp ]] || { fields+=(path mode); captions+=('XHTTP 路径（/开头，字母数字/_-）' 'XHTTP 模式（auto/packet-up/stream-up/stream-one）'); } ;;
+                if [[ $(jq -r '.security // "reality"' <<< "$original") == tls ]]; then
+                    fields+=(sni uuid); captions+=('TLS SNI' 'UUID')
+                else
+                    fields+=(sni target uuid short_id keys)
+                    captions+=('REALITY SNI' 'REALITY 目标（域名:端口）' 'UUID' 'ShortID（偶数位十六进制）' 'REALITY 公私钥（成对替换）')
+                fi
+                if [[ $type == vless-xhttp ]]; then
+                    fields+=(path mode xhttp_options enc tls)
+                    captions+=('XHTTP 路径' 'XHTTP 模式（auto/packet-up/stream-up/stream-one）' 'XHTTP 自定义传输参数' 'VLESS Encryption（ENC）' '使用 TLS 证书和私钥（替换当前传输安全设置）')
+                fi ;;
             shadowsocks)
                 fields+=(password)
                 if [[ $(jq -r .method <<< "$original") == 2022-blake3-aes-256-gcm ]]; then captions+=('SS2022 AES-256 主密钥（32字节Base64）')
@@ -551,6 +572,14 @@ xm_menu_edit() {
     xm_info '回车保留当前值；:q 取消。ID 与协议类型固定，秘密不默认回显。'
     while :; do
         case $field in
+            enc)
+                xm_menu_enc_mode keep || return 2
+                [[ $XM_ENC_MODE != keep ]] || return 0
+                candidate=$(xm_menu_enc_candidate "$original" "$XM_ENC_MODE") || return $?
+                XM_VALUE=$XM_ENC_MODE ;;
+            xhttp_options)
+                XM_VALUE=$(xm_menu_xhttp_options "$(jq -c '.xhttp_options // {}' <<< "$original")") || return 2
+                candidate=$(xm_node_patch "$original" "$field" "$XM_VALUE") || continue ;;
             tls)
                 xm_read XM_SNI '新TLS SNI' "$(jq -r .sni <<< "$original")" || return 2
                 xm_read XM_CERT '新证书绝对路径' '/etc/ssl/xray/fullchain.pem' || return 2
@@ -576,11 +605,16 @@ xm_menu_edit() {
     xm_yes "$XM_CONFIRM" || { xm_info '已取消修改。'; return 2; }
     local XM_YES=1 XM_EXPECTED_CANDIDATE=$candidate
     if [[ $field == tls ]]; then xm_dispatch edit "$id" tls "$XM_CERT" "$XM_KEY" "$XM_SNI"
+    elif [[ $field == enc && $XM_VALUE != none ]]; then
+        xm_dispatch edit "$id" enc manual < <(jq -r '.decryption,.encryption' <<< "$candidate")
     elif [[ $field == keys ]]; then xm_dispatch edit "$id" keys "$XM_PRIVATE" "$XM_PUBLIC"; else xm_dispatch edit "$id" "$field" "$XM_VALUE"; fi
 }
 xm_menu_node_details() {
     local node=$1 XM_CHOICE
     jq '[["核心",(if .type=="hysteria2" then (if .engine=="xray" then "Xray" else "sing-box（历史节点）" end) elif .type=="anytls" or .type=="tuicv5" then "sing-box（历史节点）" else "Xray" end)]] + [to_entries[] | select(.key=="sni" or .key=="target" or .key=="path" or .key=="mode" or .key=="method") | [(if .key=="sni" then "SNI" elif .key=="target" then "目标" elif .key=="path" then "路径" elif .key=="mode" then "模式" else "加密" end),.value]]' <<< "$node" | xm_ui_fields || return 1
+    if [[ $(jq -r .type <<< "$node") == vless-xhttp ]]; then
+        jq '[[ "传输安全",(.security // "reality")],["ENC",(if has("encryption") then "开启（X25519）" else "关闭" end)],["传输参数",((.xhttp_options // {})|tojson)]]' <<< "$node" | xm_ui_fields || return 1
+    fi
     xm_info '凭据保持隐藏；查看客户端链接请选择“分享链接”。'
     xm_route_display "$node" || return 1
     printf '\n' >&2
@@ -1207,6 +1241,62 @@ xm_menu_password() {
         return 0
     done
 }
+xm_menu_xhttp_options() {
+    local current=$1 key next XM_INPUT XM_VALUE
+    while :; do
+        xm_info "当前 XHTTP 传输参数 $current"
+        xm_ui_item 1 'Host（域名或 IPv4）'
+        xm_ui_item 2 'xPaddingBytes（1..8192，例如 100-1000）'
+        xm_ui_item 3 'noGRPCHeader（true / false）'
+        xm_ui_item 4 'noSSEHeader（true / false）'
+        xm_ui_item 0 '完成'
+        xm_read XM_INPUT '选择字段，或粘贴完整 JSON 对象' 0 || return 2
+        case $XM_INPUT in
+            0) printf '%s\n' "$current"; return 0 ;;
+            1) key=host ;; 2) key=xPaddingBytes ;; 3) key=noGRPCHeader ;; 4) key=noSSEHeader ;;
+            *) next=$(protocol_xhttp_options "$XM_INPUT") || continue
+               current=$next; continue ;;
+        esac
+        while :; do
+            xm_read XM_VALUE "$key（输入 - 恢复默认）" "$(jq -r --arg k "$key" 'if has($k) then .[$k]|tostring else "-" end' <<< "$current")" || return 2
+            next=$(jq -c --arg k "$key" --arg v "$XM_VALUE" '
+                if $v=="-" then del(.[$k])
+                elif ($k=="noGRPCHeader" or $k=="noSSEHeader") and ($v=="true" or $v=="false") then .[$k]=($v=="true")
+                else .[$k]=$v end' <<< "$current") || return 1
+            if next=$(protocol_xhttp_options "$next"); then current=$next; break; fi
+        done
+    done
+}
+xm_menu_enc_mode() {
+    local default=${1:-none}
+    while :; do
+        xm_read XM_ENC_MODE 'ENC（none 关闭，auto 生成 X25519 参数对，manual 输入已有参数对）' "$default" || return 2
+        case $XM_ENC_MODE in none|auto|manual) return 0 ;; keep) [[ $default == keep ]] && return 0 ;; esac
+        xm_error '请输入提示中的 ENC 选项。'
+    done
+}
+xm_menu_enc_candidate() {
+    local status
+    while :; do
+        protocol_set_enc "$1" "$2" && return 0
+        status=$?
+        [[ $2 == manual && $status != 2 ]] || return "$status"
+        xm_error '请重新输入配对的 ENC 参数，或输入 :q 取消。'
+    done
+}
+xm_menu_finish_xhttp() {
+    local XM_ENC_MODE options candidate
+    options=$(xm_menu_xhttp_options '{}') || return 2
+    [[ $options == '{}' ]] || set -- "$@" "$options"
+    xm_menu_enc_mode || return 2
+    if [[ $XM_ENC_MODE == manual ]]; then
+        candidate=$(xm_menu_enc_candidate "$XM_MENU_NODE" manual) || return $?
+        xm_dispatch add "$@" --enc manual < <(jq -r '.decryption,.encryption' <<< "$candidate")
+    else
+        [[ $XM_ENC_MODE == none ]] || set -- "$@" --enc "$XM_ENC_MODE"
+        xm_dispatch add "$@"
+    fi
+}
 xm_menu_add() {
     local XM_CHOICE XM_ID XM_NAME XM_PORT XM_ADDRESS XM_SNI XM_TARGET XM_PATH XM_MODE XM_PASSWORD XM_CERT XM_KEY XM_USERNAME XM_METHOD
     local XM_MENU_NODE XM_INPUT suffix prefix default_id default_name default_port default_password type attempts
@@ -1218,11 +1308,12 @@ xm_menu_add() {
     xm_ui_item 4 'VLESS WebSocket + TLS'
     xm_ui_item 5 'Hysteria2 / HY2（Xray）'
     xm_ui_item 6 'SOCKS5（账号密码认证）'
+    xm_ui_item 7 'VLESS XHTTP + TLS（自备证书）'
     printf '\n' >&2; xm_ui_item 0 '返回'
     xm_info '回车使用方括号中的默认值；任意字段输入 :q 取消。'
     while :; do
         xm_read XM_CHOICE '选择协议' '1' || return 2
-        case $XM_CHOICE in 0) return 0 ;; 1) type=vless-reality; prefix=REALITY; break ;; 2) type=vless-xhttp; prefix=XHTTP; break ;; 3) type=shadowsocks; prefix=SS2022; break ;; 4) type=vless-ws; prefix=WS; break ;; 5) type=hysteria2; prefix=HY2; break ;; 6) type=socks5; prefix=SOCKS5; break ;; *) xm_error '请输入 0..6。' ;; esac
+        case $XM_CHOICE in 0) return 0 ;; 1) type=vless-reality; prefix=REALITY; break ;; 2) type=vless-xhttp; prefix=XHTTP; break ;; 3) type=shadowsocks; prefix=SS2022; break ;; 4) type=vless-ws; prefix=WS; break ;; 5) type=hysteria2; prefix=HY2; break ;; 6) type=socks5; prefix=SOCKS5; break ;; 7) type=vless-xhttp-tls; prefix=XHTTP; break ;; *) xm_error '请输入 0..7。' ;; esac
     done
     [[ $type != hysteria2 ]] || xm_hy2_core_ready || return 1
     default_id=
@@ -1268,7 +1359,7 @@ xm_menu_add() {
             xm_menu_field XM_PATH path 'XHTTP 路径（/开头，字母数字/_-）' "$XM_PATH" || return 2
             xm_menu_field XM_MODE mode 'XHTTP 模式（auto/packet-up/stream-up/stream-one）' packet-up || return 2
             xm_info 'UUID、REALITY 密钥与 ShortID 已随机生成，秘密保持隐藏。'
-            xm_dispatch add "$type" "$XM_ID" "$XM_NAME" "$XM_PORT" "$XM_ADDRESS" "$XM_SNI" "$XM_TARGET" "$XM_PATH" "$XM_MODE" "$(jq -r .uuid <<< "$XM_MENU_NODE")" "$(jq -r .private_key <<< "$XM_MENU_NODE")" "$(jq -r .public_key <<< "$XM_MENU_NODE")" "$(jq -r .short_id <<< "$XM_MENU_NODE")"
+            xm_menu_finish_xhttp "$type" "$XM_ID" "$XM_NAME" "$XM_PORT" "$XM_ADDRESS" "$XM_SNI" "$XM_TARGET" "$XM_PATH" "$XM_MODE" "$(jq -r .uuid <<< "$XM_MENU_NODE")" "$(jq -r .private_key <<< "$XM_MENU_NODE")" "$(jq -r .public_key <<< "$XM_MENU_NODE")" "$(jq -r .short_id <<< "$XM_MENU_NODE")"
             ;;
         socks5)
             xm_menu_draft "$type" "$XM_ID" "$XM_NAME" "$XM_PORT" "$XM_ADDRESS" || return 1
@@ -1276,13 +1367,16 @@ xm_menu_add() {
             xm_menu_password XM_PASSWORD "$(jq -r .password <<< "$XM_MENU_NODE")" || return 2
             xm_dispatch add "$type" "$XM_ID" "$XM_NAME" "$XM_PORT" "$XM_ADDRESS" "$XM_USERNAME" "$XM_PASSWORD"
             ;;
-        vless-ws|hysteria2)
+        vless-ws|hysteria2|vless-xhttp-tls)
             xm_warning '需要有效证书及匹配私钥，SAN须包含TLS SNI；不自动跳过客户端证书验证。'
             while :; do
                 xm_read XM_SNI 'TLS SNI（证书SAN中的域名/IP）' "$XM_ADDRESS" || return 2
                 xm_read XM_CERT '证书绝对路径' '/etc/ssl/xray/fullchain.pem' || return 2
                 xm_read XM_KEY '匹配私钥绝对路径' '/etc/ssl/xray/private.key' || return 2
-                if [[ $type == vless-ws ]]; then
+                if [[ $type == vless-xhttp-tls ]]; then
+                    XM_PATH="/$(openssl rand -hex 8)" || return 1
+                    xm_menu_draft "$type" "$XM_ID" "$XM_NAME" "$XM_PORT" "$XM_ADDRESS" "$XM_SNI" "$XM_PATH" packet-up "$XM_CERT" "$XM_KEY" && break
+                elif [[ $type == vless-ws ]]; then
                     XM_PATH="/$(openssl rand -hex 8)" || return 1
                     xm_menu_draft "$type" "$XM_ID" "$XM_NAME" "$XM_PORT" "$XM_ADDRESS" "$XM_SNI" "$XM_PATH" "$XM_CERT" "$XM_KEY" && break
                 else
@@ -1291,6 +1385,10 @@ xm_menu_add() {
                 xm_warning 'TLS参数或证书无效，请重新输入；:q可取消。'
             done
             case $type in
+                vless-xhttp-tls)
+                    xm_menu_field XM_PATH path 'XHTTP 路径（/开头，字母数字/_-）' "$XM_PATH" || return 2
+                    xm_menu_field XM_MODE mode 'XHTTP 模式（auto/packet-up/stream-up/stream-one）' packet-up || return 2
+                    xm_menu_finish_xhttp "$type" "$XM_ID" "$XM_NAME" "$XM_PORT" "$XM_ADDRESS" "$XM_SNI" "$XM_PATH" "$XM_MODE" "$XM_CERT" "$XM_KEY" ;;
                 vless-ws)
                     xm_menu_field XM_PATH path 'WS路径（/开头，字母数字/_-）' "$XM_PATH" || return 2
                     xm_dispatch add "$type" "$XM_ID" "$XM_NAME" "$XM_PORT" "$XM_ADDRESS" "$XM_SNI" "$XM_PATH" "$XM_CERT" "$XM_KEY" "$(jq -r .uuid <<< "$XM_MENU_NODE")" ;;
@@ -1357,7 +1455,7 @@ xm_menu_upgrade() {
             s|S) xm_dispatch upgrade-extra; return $? ;;
             m|M)
                 while :; do
-                    xm_read XM_VERSION '目标版本（例 v26.10.31）' '' ':q 返回' || return 2
+                    xm_read XM_VERSION '目标版本（例 v26.11.9）' '' ':q 返回' || return 2
                     xm_version_valid "$XM_VERSION" && break
                 done
                 selected_label='手动指定版本'; break ;;

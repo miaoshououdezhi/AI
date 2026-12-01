@@ -82,6 +82,9 @@ TEST_SECRET_VALUES+=("$private" "$public")
 xm_dispatch edit reality-one keys "$private" "$public" || fail 'valid new key pair rejected'
 xm_dispatch edit xhttp-one path /changed-path || fail 'XHTTP path edit'
 xm_dispatch edit xhttp-one mode stream-one || fail 'XHTTP mode edit'
+xm_dispatch edit xhttp-one xhttp_options '{"host":"cdn.example.com","xPaddingBytes":256}' || fail 'advanced XHTTP edit'
+jq -e '.inbounds[]|select(.tag=="node-xhttp-one")|.streamSettings.xhttpSettings.host=="cdn.example.com"' "$XM_CONFIG" >/dev/null || fail 'missing XHTTP host'
+xm_dispatch edit xhttp-one xhttp_options '{}' || fail 'clear XHTTP overrides'
 state_validate "$XM_STATE" || fail 'edited state invalid'
 pass 'three protocol edits preserve identity/other nodes, skip own port, accept fresh matched keys'
 
@@ -101,6 +104,8 @@ reject_edit ss-one name $'bad\033[31m'
 reject_edit ss-one password AAAAA
 reject_edit reality-one uuid invalid
 reject_edit reality-one short_id abc
+reject_edit xhttp-one xhttp_options '{"host":"bad/path"}'
+reject_edit xhttp-one enc manual <<< $'mismatched\ninvalid'
 reject_edit xhttp-one mode invalid
 reject_edit xhttp-one path '/bad?query'
 reject_edit xhttp-one path '/bad//path'

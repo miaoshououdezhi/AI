@@ -8,7 +8,7 @@ export XM_ROOT=$scratch/root
 source "$repo/xray-manager.sh"
 trap 'rm -rf -- "$scratch"' EXIT
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
-[[ $XM_DEFAULT_CORE_VERSION == v26.10.31 ]] || fail 'default stable version'
+[[ $XM_DEFAULT_CORE_VERSION == v26.11.9 ]] || fail 'default stable version'
 # Removed protocols cannot reach filesystem preparation through the CLI.
 xm_ready() { touch "$scratch/reached-ready"; return 1; }
 for type in anytls tuicv5; do
@@ -28,14 +28,14 @@ for version in 26.3.27 26.10.28 malformed; do
     export TEST_CORE_VERSION=$version
     if xm_hy2_core_ready > "$scratch/out" 2> "$scratch/err"; then fail 'old/unknown core accepted for new HY2'; fi
 done
-# Menu offers exactly the six active protocols.
+# Menu offers the active protocols and both XHTTP security variants.
 xm_menu_ready() { return 0; }
 printf '0\n' | xm_menu_add > "$scratch/out" 2> "$scratch/add-menu"
 python3 - "$scratch/add-menu" <<'PY'
 import pathlib,re,sys
 s=pathlib.Path(sys.argv[1]).read_text()
 assert not any(x in s for x in ('AnyTLS','TUIC'))
-assert re.findall(r'^\[(\d+)\]',s,re.M)==['1','2','3','4','5','6','0']
+assert re.findall(r'^\[(\d+)\]',s,re.M)==['1','2','3','4','5','6','7','0']
 assert 'HY2（Xray）' in s
 PY
 mkdir -p "$XM_ETC"
@@ -86,4 +86,4 @@ assert '── 分享结果 ──' in s
 assert not '\x1b' in s
 PY
 done
-printf 'PASS: six add protocols, rejected removed CLI, actual HY2 version gate, SS128/256 input, aligned cards and exact URI\n'
+printf 'PASS: add menu with TLS and REALITY XHTTP, rejected removed CLI, actual HY2 version gate, SS128/256 input, aligned cards and exact URI\n'

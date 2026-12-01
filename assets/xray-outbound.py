@@ -31,6 +31,47 @@ def host(value):
         need(bool(re.fullmatch(r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", value)), "地址必须是裸 IP 或 ASCII 域名")
     return value
 
+def validate_xhttp_options(options):
+    need(isinstance(options, dict), "XHTTP 参数必须是 JSON 对象")
+    need(set(options) <= {"host", "xPaddingBytes", "noGRPCHeader", "noSSEHeader"}, "含未知 XHTTP 参数")
+    if "host" in options:
+        value = host(options["host"])
+        need(":" not in value, "XHTTP Host 仅支持 ASCII 域名或 IPv4")
+        if re.fullmatch(r"[0-9.]+", value):
+            try:
+                ipaddress.IPv4Address(value)
+            except ValueError:
+                raise ValueError("XHTTP Host 的 IPv4 格式无效") from None
+    for key in ("noGRPCHeader", "noSSEHeader"):
+        need(key not in options or type(options[key]) is bool, key + " 必须为 true 或 false")
+    if "xPaddingBytes" in options:
+        padding = options["xPaddingBytes"]
+        need(type(padding) in (str, int), "xPaddingBytes 须为整数或范围字符串")
+        match = re.fullmatch(r"([1-9][0-9]{0,3})(?:-([1-9][0-9]{0,3}))?", str(padding))
+        need(match, "xPaddingBytes 需要正整数或范围，例如 100-1000")
+        low, high = match.groups()
+        need(int(low) <= int(high or low) <= 8192, "xPaddingBytes 须在 1..8192 字节内，起点不得大于终点")
+    return options
+
+def parse_xhttp_options(raw):
+    def unique(pairs):
+        result = dict(pairs)
+        need(len(result) == len(pairs), "XHTTP 参数重复")
+        return result
+    need(len(raw) <= 2048, "XHTTP 参数过长")
+    try:
+        options = json.loads(raw, object_pairs_hook=unique)
+    except (json.JSONDecodeError, RecursionError):
+        raise ValueError("XHTTP 参数须为合法 JSON") from None
+    return validate_xhttp_options(options)
+
+def enc_client_key(value):
+    match = re.fullmatch(r"mlkem768x25519plus\.(native|xorpub|random)\.(?:0rtt|1rtt)\.([A-Za-z0-9_-]{43})", text(value))
+    need(match, "ENC encryption 须为 X25519 认证的客户端参数")
+    key = base64.urlsafe_b64decode(match[2] + "=")
+    need(any(key) and base64.urlsafe_b64encode(key).decode().rstrip("=") == match[2], "ENC 公钥编码无效")
+    return match[1], key
+
 def decode(value):
     need(not re.search(r"%(?![0-9A-Fa-f]{2})", value), "URI 百分号编码无效")
     return text(urllib.parse.unquote(value, errors="strict"), empty=True)
@@ -94,7 +135,7 @@ def parse_uri(uri):
         return {"protocol": "shadowsocks", "settings": {"servers": [{"address": address, "port": port, "method": method, "password": password}]}}
     allowed = {"type", "security", "sni", "fp", "alpn", "path", "host"}
     if u.scheme == "vless":
-        allowed |= {"encryption", "flow", "pbk", "sid", "spx", "mode", "headerType"}
+        allowed |= {"encryption", "flow", "pbk", "sid", "spx", "mode", "extra", "headerType"}
     need(set(q) <= allowed, "节点链接含暂不支持的参数")
     network = q.get("type", "tcp")
     network = {"tcp": "raw", "websocket": "ws"}.get(network, network)
@@ -107,6 +148,7 @@ def parse_uri(uri):
         need(q["headerType"] == "none" and network == "raw", "不支持此 RAW 伪装")
     need(network != "raw" or not ({"path", "host", "mode"} & set(q)), "RAW 链接含不兼容的传输参数")
     need(network == "xhttp" or "mode" not in q, "mode 参数只适用于 XHTTP")
+    need(network == "xhttp" or "extra" not in q, "extra 只适用于 XHTTP")
     stream = {"network": network, "security": security}
     sni = host(q.get("sni", address))
     need(":" not in sni, "SNI 必须为域名或 IPv4")
@@ -146,14 +188,21 @@ def parse_uri(uri):
             mode = q.get("mode", "auto")
             need(mode in {"auto", "packet-up", "stream-up", "stream-one"}, "XHTTP mode 无效")
             transport["mode"] = mode
+            if "extra" in q:
+                extra = parse_xhttp_options(q["extra"])
+                need("host" not in extra, "请在链接的 host 字段设置 Host")
+                transport.update(extra)
         stream["xhttpSettings" if network == "xhttp" else "wsSettings"] = transport
     if u.scheme == "vless":
         need(str(uuid.UUID(credential)) == credential.lower(), "VLESS UUID 格式无效")
-        need(q.get("encryption", "none") == "none", "暂不支持 VLESS Encryption 链接")
+        encryption = q.get("encryption", "none")
+        if encryption != "none":
+            need(network == "xhttp", "ENC 仅支持 XHTTP 节点")
+            enc_client_key(encryption)
         flow = q.get("flow", "")
         need(flow in {"", "xtls-rprx-vision", "xtls-rprx-vision-udp443"}, "VLESS flow 无效")
         need(not flow or network == "raw", "Vision flow 只支持 RAW 出站")
-        user = {"id": credential, "encryption": "none"}
+        user = {"id": credential, "encryption": encryption}
         if flow:
             user["flow"] = flow
         return {"protocol": "vless", "settings": {"vnext": [{"address": address, "port": port, "users": [user]}]}, "streamSettings": stream}
@@ -217,7 +266,13 @@ def augment(state, config):
 
 def main():
     command = sys.argv[1]
-    if command == "route":
+    if command == "xhttp-options":
+        try:
+            result = parse_xhttp_options(sys.stdin.read(2049))
+        except ValueError as exc:
+            print("[错误] " + str(exc), file=sys.stderr)
+            sys.exit(1)
+    elif command == "route":
         fields = sys.stdin.buffer.read(32769)
         need(len(fields) <= 32768, "出站输入过大")
         fields = fields.decode().split("\0")
