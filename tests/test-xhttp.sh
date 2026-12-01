@@ -42,14 +42,52 @@ for field in uuid private_key public_key short_id; do
     [[ $(jq -r --arg f "$field" '.[$f]' "$scratch/node.json") != "$(jq -r --arg f "$field" '.[$f]' "$scratch/next.json")" ]]
 done
 printf 'PASS XHTTP validation, IPv6 URI, no private key/flow, random credentials\n'
+options='{"host":"front.example.com","xPaddingBytes":"100-1000","noGRPCHeader":true,"noSSEHeader":false}'
+for invalid in 'null' '[]' '{"unknown":1}' '{"host":"bad host"}' '{"host":"999.2.3.4"}' \
+    '{"xPaddingBytes":"128-64"}' '{"xPaddingBytes":8193}' '{"noGRPCHeader":"true"}' '{"noSSEHeader":true,"noSSEHeader":false}'; do
+    reject protocol_xhttp_options "$invalid"
+done
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=server.example.com -addext subjectAltName=DNS:server.example.com \
+    -keyout "$scratch/server.key" -out "$scratch/cert.pem" >/dev/null 2>&1
+chmod 600 "$scratch/server.key"
+tls_args=(vless-xhttp-tls tls-node TLS 8443 localhost server.example.com /tls stream-up "$scratch/cert.pem" "$scratch/server.key")
+protocol_new "${tls_args[@]}" "$options" --enc auto > "$scratch/tls-node.json"
+jq -r '.decryption,.encryption' "$scratch/tls-node.json" > "$scratch/pair"
+protocol_new vless-xhttp enc-node ENC 8444 localhost www.example.com www.example.com:443 /enc auto "$options" --enc manual \
+    < "$scratch/pair" > "$scratch/enc-node.json"
+reject protocol_validate_node "$(jq '.sni="wrong.example.com"' "$scratch/tls-node.json")"
+reject protocol_validate_node "$(jq '.encryption |= sub("\\.native\\.";".random.")' "$scratch/enc-node.json")"
+other=$(protocol_set_enc "$(cat "$scratch/enc-node.json")" auto)
+reject protocol_validate_node "$(jq -c --slurpfile n "$scratch/tls-node.json" '.decryption=$n[0].decryption' <<< "$other")"
+for variant in tls enc; do
+    node=$(cat "$scratch/$variant-node.json")
+    jq -n --slurpfile n "$scratch/$variant-node.json" '{schema_version:1,nodes:$n}' > "$scratch/variant-state"
+    protocol_generate "$scratch/variant-state" "$scratch/server.json"
+    uri=$(protocol_share "$node")
+    [[ $uri != *"$(jq -r .decryption <<< "$node")"* && $uri != *"PRIVATE%20KEY"* ]]
+    protocol_outbound_route "$uri" all '[]' '[]' > "$scratch/route"
+    jq --slurpfile r "$scratch/route" '.nodes[0].outbound_route=$r[0]' "$scratch/variant-state" > "$scratch/roundtrip-state"
+    protocol_generate "$scratch/roundtrip-state" "$scratch/roundtrip.json"
+    jq -e --slurpfile n "$scratch/$variant-node.json" '
+        .inbounds[0] as $i | .outbounds[-1] as $o |
+        $i.settings.decryption==$n[0].decryption and $o.settings.vnext[0].users[0].encryption==$n[0].encryption and
+        $i.streamSettings.security==$o.streamSettings.security and
+        $i.streamSettings.xhttpSettings==$o.streamSettings.xhttpSettings and
+        $i.streamSettings.xhttpSettings==($n[0].xhttp_options+{path:$n[0].path,mode:$n[0].mode})' "$scratch/roundtrip.json" >/dev/null
+    "$core" run -test -config "$scratch/roundtrip.json"
+    jq '.outbounds[-1]' "$scratch/roundtrip.json" > "$scratch/$variant-outbound.json"
+done
+printf 'PASS native TLS and REALITY with ENC, parameter checks and share URI roundtrip\n'
 for mode in packet-up auto stream-up stream-one; do
-    jq --arg mode "$mode" '.mode=$mode' "$scratch/node.json" > "$scratch/current.json"
+    fixture="$scratch/node.json"
+    if [[ ${1:-} == --tls-e2e ]]; then fixture="$scratch/tls-node.json"; fi
+    jq --arg mode "$mode" '.mode=$mode' "$fixture" > "$scratch/current.json"
     jq -n --slurpfile n "$scratch/current.json" '{schema_version:1,nodes:$n}' > "$scratch/state.json"
     protocol_generate "$scratch/state.json" "$scratch/server.json"
     jq -e --arg mode "$mode" '.inbounds[0].streamSettings.network=="xhttp" and .inbounds[0].streamSettings.xhttpSettings.mode==$mode and (.inbounds[0].settings.clients[0]|has("flow")|not)' "$scratch/server.json" >/dev/null
     "$core" run -test -config "$scratch/server.json"
     printf 'PASS native XHTTP mode %s\n' "$mode"
-    [[ ${1:-} == --e2e ]] || continue
+    [[ ${1:-} == --e2e || ${1:-} == --tls-e2e ]] || continue
     # Only the test copy removes private routing restrictions to reach its own
     # loopback HTTP fixture. Production routing remains unchanged.
     "$py" - "$scratch" <<'PY'
@@ -62,7 +100,16 @@ n=json.loads((p/'current.json').read_text()); cfg=json.loads((p/'server.json').r
 # Permit only this fixture IP and exact temporary port in this test copy.
 # Older stable cores ignore the unsupported finalRules key.
 cfg['outbounds'][0]['settings']={'finalRules':[{'action':'allow','ip':['127.0.0.1/32'],'port':str(ports[2])}]}
-client={'log':{'loglevel':'warning'},'inbounds':[{'listen':'127.0.0.1','port':ports[1],'protocol':'socks','settings':{'auth':'noauth','udp':False}}],'outbounds':[{'protocol':'vless','settings':{'vnext':[{'address':'127.0.0.1','port':ports[0],'users':[{'id':n['uuid'],'encryption':'none'}]}]},'streamSettings':{'network':'xhttp','security':'reality','xhttpSettings':{'path':n['path'],'mode':n['mode']},'realitySettings':{'serverName':n['sni'],'fingerprint':'chrome','password':n['public_key'],'shortId':n['short_id']}}}]}
+client={'log':{'loglevel':'warning'},'inbounds':[{'listen':'127.0.0.1','port':ports[1],'protocol':'socks','settings':{'auth':'noauth','udp':False}}],'outbounds':[]}
+if n.get('security') == 'tls':
+    outbound=json.loads((p/'tls-outbound.json').read_text())
+    outbound['settings']['vnext'][0].update(address='127.0.0.1',port=ports[0])
+    outbound['streamSettings']['xhttpSettings']['mode']=n['mode']
+    # Trust only the locally generated fixture certificate for this client.
+    outbound['streamSettings']['tlsSettings']['certificates']=[{'usage':'verify','certificate':n['tls_cert'].splitlines()}]
+else:
+    outbound={'protocol':'vless','settings':{'vnext':[{'address':'127.0.0.1','port':ports[0],'users':[{'id':n['uuid'],'encryption':'none'}]}]},'streamSettings':{'network':'xhttp','security':'reality','xhttpSettings':{'path':n['path'],'mode':n['mode']},'realitySettings':{'serverName':n['sni'],'fingerprint':'chrome','password':n['public_key'],'shortId':n['short_id']}}}
+client['outbounds']=[outbound]
 (p/'server.json').write_text(json.dumps(cfg)); (p/'client.json').write_text(json.dumps(client)); (p/'ports').write_text('\n'.join(map(str,ports))+'\n'); (p/'payload').write_text('xray-manager-xhttp-e2e\n')
 for s in sockets:s.close()
 PY

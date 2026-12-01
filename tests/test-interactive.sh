@@ -227,14 +227,14 @@ for TEST_REPLY in y Y yes YES YeS; do xm_yes "$TEST_REPLY" || fail 'confirmation
 for TEST_REPLY in '' n no true 'yes '; do if xm_yes "$TEST_REPLY"; then fail 'invalid confirmation accepted'; fi; done
 pass 'y/yes confirmation accepts any case and rejects other values'
 
-printf '2\n\n\n\n\n\n\n\n\n' > "$TEST_ROOT/input"
+printf '2\n\n\n\n\n\n\n\n\n\n\n' > "$TEST_ROOT/input"
 xm_menu_add < "$TEST_ROOT/input" > /dev/null 2> "$TEST_ROOT/xhttp.log" || fail 'XHTTP default interaction'
 jq -e '.[1]=="vless-xhttp" and (.[8]|test("^/[0-9a-f]{16}$")) and .[9]=="packet-up"' "$TEST_CALL" >/dev/null || fail 'XHTTP draft arguments'
 mapfile -t TEST_ARGS < <(jq -r '.[]' "$TEST_CALL")
 protocol_new "${TEST_ARGS[@]:1}" > "$TEST_ROOT/xhttp.json" || fail 'XHTTP draft invalid'
 if grep -q 'Trojan TLS' "$TEST_ROOT/xhttp.log"; then fail 'Trojan still offered for new nodes'; fi
 TEST_FIRST_XHTTP=$(cat "$TEST_ROOT/xhttp.json")
-printf '2\n\n\n\n\n\n\n\n\n' > "$TEST_ROOT/input"
+printf '2\n\n\n\n\n\n\n\n\n\n\n' > "$TEST_ROOT/input"
 xm_menu_add < "$TEST_ROOT/input" > /dev/null 2> /dev/null || fail 'second XHTTP interaction'
 mapfile -t TEST_ARGS < <(jq -r '.[]' "$TEST_CALL")
 TEST_SECOND_XHTTP=$(protocol_new "${TEST_ARGS[@]:1}") || fail 'second XHTTP node'
@@ -245,10 +245,16 @@ xm_node_unique_secrets "$TEST_SECOND_XHTTP" || fail 'independent random keys rej
 state_empty v26.3.27 > "$XM_STATE"
 pass 'XHTTP REALITY defaults validate, change per request and reject reused path/credentials'
 
+# Set two advanced fields interactively, retry invalid data and clear one.
+options=$(printf '1\nbad host\ncdn.example.com\n2\n300-100\n100-300\n3\nfalse\n2\n-\n0\n' |
+    xm_menu_xhttp_options '{}') || fail 'advanced XHTTP prompts'
+jq -e '.=={host:"cdn.example.com",noGRPCHeader:false}' <<< "$options" >/dev/null || fail 'XHTTP field selection lost data'
+pass 'XHTTP field selection validates, retries and resets individual values'
+
 # New-node defaults must reach the dispatcher and real protocol validation,
 # while an existing node and its edit defaults retain the user's chosen SNI.
 for TEST_PROTOCOL_CHOICE in 1 2; do
-    printf '%s\n\n\n\n\n\n\n\n' "$TEST_PROTOCOL_CHOICE" > "$TEST_ROOT/input"
+    printf '%s\n\n\n\n\n\n\n\n\n\n' "$TEST_PROTOCOL_CHOICE" > "$TEST_ROOT/input"
     xm_menu_add < "$TEST_ROOT/input" >/dev/null 2> "$TEST_ROOT/default-sni.log" || fail 'default SNI interaction'
     jq -e '.[6]=="genshin.hoyoverse.com" and .[7]=="genshin.hoyoverse.com:443"' "$TEST_CALL" >/dev/null || fail 'default SNI or target differs'
     grep -Fq '[genshin.hoyoverse.com]' "$TEST_ROOT/default-sni.log" || fail 'default SNI prompt differs'
@@ -271,7 +277,7 @@ pass 'REALITY and XHTTP default to genshin.hoyoverse.com:443, while existing SNI
 
 # One SNI prompt automatically selects and validates the target for both types.
 for TEST_PROTOCOL_CHOICE in 1 2; do
-    printf '%s\n\n\n\n8.8.4.4\nwww.example.com\n\n\n' "$TEST_PROTOCOL_CHOICE" > "$TEST_ROOT/input"
+    printf '%s\n\n\n\n8.8.4.4\nwww.example.com\n\n\n\n\n' "$TEST_PROTOCOL_CHOICE" > "$TEST_ROOT/input"
     xm_menu_add < "$TEST_ROOT/input" >/dev/null 2> "$TEST_ROOT/sni-once.log" || fail 'single SNI interaction'
     jq -e '.[6]=="www.example.com" and .[7]=="www.example.com:443"' "$TEST_CALL" >/dev/null || fail 'automatic target differs from SNI'
     [[ $(grep -o 'REALITY SNI（域名/IPv4）' "$TEST_ROOT/sni-once.log" | wc -l) == 1 ]] || fail 'SNI prompted more than once'

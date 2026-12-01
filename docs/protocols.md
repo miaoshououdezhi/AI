@@ -6,12 +6,13 @@
 | --- | --- | --- |
 | `vless-reality` | VLESS + REALITY + Vision，TCP / RAW | UUID、X25519 密钥对、SNI、target、ShortID |
 | `vless-xhttp` | VLESS + XHTTP + REALITY | REALITY 参数、path、mode；不使用 Vision flow |
+| `vless-xhttp-tls` | VLESS + XHTTP + TLS（H2） | SNI、证书及私钥、path、mode，可选 ENC |
 | `shadowsocks` | Shadowsocks 2022，TCP / UDP | `2022-blake3-aes-128-gcm` / `2022-blake3-aes-256-gcm`，分别为 16 / 32 字节标准 Base64 密钥 |
 | `vless-ws` | VLESS + WebSocket + TLS | UUID、SNI、WS 路径、证书与私钥 |
 | `socks5` | 认证 SOCKS5，TCP / UDP | 用户名和密码；协议本身无传输加密 |
 | `hysteria2` | Hysteria2 / HY2，QUIC / UDP | 密码、SNI、证书与私钥 |
 
-添加菜单与 CLI 支持以上六种协议，均使用 Xray，默认版本为 v26.10.31。历史辅助核心节点可继续管理、分享及备份。
+添加菜单与 CLI 支持以上协议，均使用 Xray，默认版本为 v26.11.9。历史辅助核心节点可继续管理、分享及备份。
 
 ## 通用字段
 
@@ -38,9 +39,34 @@ xy add shadowsocks ss-a 'SS2022 AES128' 3443 server.example.com
 xy add shadowsocks ss-b 'SS2022 AES256' 3444 server.example.com '' 2022-blake3-aes-256-gcm
 ```
 
+### XHTTP 传输参数、ENC 和证书
+
+在 `xy → 添加节点` 中选 `[2] VLESS XHTTP + REALITY` 或 `[7] VLESS XHTTP + TLS`。TLS 模式要求输入 SNI 和服务器上的证书、私钥绝对路径。Host、填充和请求或响应头开关可按编号逐项填写，也可粘贴完整 JSON。选 0 或回车完成，字段中输入 `-` 恢复该项默认值。修改已有节点时，进入“更多配置”。
+
+| 可选 JSON 字段 | 输入规则 |
+| --- | --- |
+| `host` | ASCII 域名或 IPv4，例如 `cdn.example.com`。Host 独立于 TLS SNI |
+| `xPaddingBytes` | 整数或范围字符串，例如 `128`、`"100-1000"`。管理器接受 1–8192 字节，起点须小于等于终点 |
+| `noGRPCHeader` | JSON 布尔值，`true` 关闭相应上行 gRPC 请求头 |
+| `noSSEHeader` | JSON 布尔值，`true` 关闭相应下行 SSE 响应头 |
+
+编辑时传入的对象替换整组传输参数，`{}` 恢复默认。未知字段、重复字段及错误类型会被拒绝。
+
+ENC 是独立于 REALITY / TLS 的 VLESS Encryption 选项，默认 `none`。选 `auto` 使用已安装 Xray 生成 X25519 认证参数对，选 `manual` 依次输入服务端 `decryption` 和客户端 `encryption`（隐藏输入）。手动模式支持单组 X25519 认证密钥，两端使用同一 `native`、`xorpub` 或 `random` 模式，服务端票据期为 0–99999999 秒（如 `600s`），客户端使用 `0rtt` 或 `1rtt`。保存时会从私钥推导公钥并核对。对于 `xray vlessenc` 的输出，请选择同一 X25519 分组中的两个值。
+
+```sh
+xy add vless-xhttp-tls edge 'XHTTP TLS' 443 server.example.com server.example.com /stream packet-up /etc/ssl/xray/fullchain.pem /etc/ssl/xray/private.key '{"xPaddingBytes":"100-1000"}' --enc auto
+xy edit edge xhttp_options '{"host":"server.example.com","noSSEHeader":true}'
+xy edit edge enc manual
+xy edit edge tls /etc/ssl/xray/fullchain.pem /etc/ssl/xray/private.key server.example.com
+xy share edge
+```
+
+REALITY 添加命令也接受末尾的 `[参数JSON] [--enc none|auto|manual]`，原有的可选四项凭据放在它们之前。`xy edit ID tls CERT KEY [SNI]` 可以更新 XHTTP 证书，也可以把已有 REALITY 节点切换成 TLS。证书检查有效期、SAN、密钥配对及文件权限。证书续期后需重新执行证书修改命令，重新读入 PEM 内容。切换安全模式或更换 ENC 配对后，请用新的分享链接更新客户端。链接只携带客户端 ENC 参数。导出的配置含服务端私钥。
+
 ## HY2 与 TLS
 
-新建 HY2 使用 Xray 的 Hysteria2 入站、TLS 1.3 和 QUIC / UDP，建议使用 Xray v26.10.31 或更新正式版。旧 HY2 缺少 `engine` 字段时继续使用 sing-box；新节点保存 `engine: "xray"`，生成配置、健康检查和出站路由按所属核心处理。
+新建 HY2 使用 Xray 的 Hysteria2 入站、TLS 1.3 和 QUIC / UDP，建议使用 Xray v26.11.9 或更新正式版。旧 HY2 缺少 `engine` 字段时继续使用 sing-box；新节点保存 `engine: "xray"`，生成配置、健康检查和出站路由按所属核心处理。
 
 TLS 节点读取现有证书和匹配私钥，检查生效时间、有效期、SAN 与 SNI、公私钥对应关系。文件使用绝对路径，必须是普通文件且不能是符号链接；证书和私钥不可被组或其他用户写入，私钥不可被其他用户读取。仅接受未加密 PEM 私钥。
 
@@ -60,8 +86,8 @@ xy add socks5 sk-a 'SOCKS5' 8447 server.example.com
 
 | 协议 | 其他可修改字段 |
 | --- | --- |
-| REALITY / XHTTP | UUID、SNI、target、ShortID、成对密钥 |
-| XHTTP | path、mode |
+| REALITY（含 XHTTP + REALITY） | UUID、SNI、target、ShortID、成对密钥 |
+| XHTTP | UUID、SNI、path、mode、xhttp_options、enc、TLS 证书与私钥 |
 | SS2022 | password |
 | VLESS WS | UUID、SNI、path、TLS 证书与私钥 |
 | HY2 | password、SNI、TLS 证书与私钥 |
